@@ -595,6 +595,7 @@
   <button id="memoryBtn" class="menu-row">💭 今日のことを思い出に追加</button>
   <button id="imgPromptBtn" class="menu-row">🎨 いまの場面の画像プロンプトを作る</button>
   <button id="favBtn" class="menu-row">⭐ ふたりのアルバム・記録</button>
+  <button id="arcBtn" class="menu-row">📜 退避棚（古い会話を日付ごとに読む）</button>
   <button id="openSearch" class="menu-row">🔎 メッセージ検索</button>
 </div>
 
@@ -604,6 +605,14 @@
   <div id="statsBox" class="hint" style="margin-bottom:14px;line-height:2"></div>
   <div class="hint" style="margin-bottom:10px">チャットのメッセージをタップ →「⭐アルバムに保存」で追加できるよ。ここでは長い台詞もタップすれば全文が開くよ📖 コピーは📋ボタンから。</div>
   <div id="favList"></div>
+</div>
+
+<div id="arcSheet" class="sheet" role="dialog" aria-label="退避棚">
+  <div class="sheet-handle"></div>
+  <div class="sheet-title">退避棚📜（古い会話）</div>
+  <div class="hint" style="margin-bottom:12px">会話が600通を超えて溢れた古い分が、自動でここにしまわれるよ。日付をタップで開く。読むだけで、スレッドには戻さないよ。🔎検索でも探せるし、💾バックアップにも入ってるよ。</div>
+  <div class="field"><select id="arcThreadSel"></select></div>
+  <div id="arcView"></div>
 </div>
 
 <div id="snsSheet" class="sheet" role="dialog" aria-label="タイムライン">
@@ -781,7 +790,7 @@
     <select id="depthSel">
       <option value="40">ふつう（直近40件・節約）</option>
       <option value="120">深い（直近120件）</option>
-      <option value="200">全部（保存されている約200件）</option>
+      <option value="200">いちばん深い（直近200件）</option>
     </select>
     <div class="hint">この設定は「いま開いてる話題（部屋）」にだけ効くよ。どの部屋がどの深さかは💬リストの⏳マークで確認できる。深いほど1通あたりのトークン消費が増える（無料枠のGemmaやFlashなら気にしなくてOK、Pro級は節約推奨）。大事なことは今まで通り💭で思い出ノートへ。</div>
   </div>
@@ -931,6 +940,9 @@
   <button class="btn primary" id="saveBtn">保存する</button>
   <button class="btn line" data-pane="data" id="backupBtn">💾 バックアップを保存（設定＋思い出＋会話）</button>
   <button class="btn line" data-pane="data" id="restoreBtn">📂 バックアップから復元</button>
+  <button class="btn line" data-pane="data" id="mergeBtn">🧩 バックアップから会話だけ合流（今の会話は消えない）</button>
+  <div class="hint" data-pane="data">会話が上で切れてしまった時に。バックアップにだけ残っている昔の会話を、今の会話に足して時刻順に並べ直すよ。設定や思い出ノートは変えないし、今の会話は1通も消えない。同じバックアップを何回合流しても増えないよ。</div>
+  <input type="file" id="mergeInput" accept="application/json,.json" hidden>
   <button class="btn line" data-pane="data" id="exportBtn">📜 この話題を読み物として保存</button>
   <button class="btn line" data-pane="data" id="syncPackBtn">🤝 ChatGPT用の同期パックを保存</button>
   <div class="hint" data-pane="data">キャラクター設定・思い出・画像用の見た目などを、ChatGPTへ渡せる安全なファイルにします。APIキーは入りません。</div>
@@ -958,6 +970,8 @@
     modelList: KP + 'modellist',
     safety: KP + 'safety',
     thinkLv: KP + 'thinklv',
+    lastBackup: KP + 'lastbackup',
+    backupNagAt: KP + 'backupnagat',
     world: KP + 'world',
     imgModel: KP + 'imgmodel',
     name:  KP + 'charname',
@@ -1020,6 +1034,7 @@
   const sheet = document.getElementById('sheet');
   const threadSheet = document.getElementById('threadSheet');
   const overlay = document.getElementById('overlay');
+  const arcSheet = document.getElementById('arcSheet');
 
   let nudgeTimer = null;
   let nudgeCount = 0;
@@ -1151,6 +1166,7 @@
         row.appendChild(mkBtn('✕', 'この部屋を削除', () => {
           if (!confirm('「' + t.name + '」の話題と履歴を削除する？戻せないよ')) return;
           localStorage.removeItem(histKey(t.id));
+          localStorage.removeItem(arcKey(t.id));
           threads = threads.filter(x => x.id !== t.id);
           if (curId === t.id){
             const first = visibleThreads()[0] || threads[0];
@@ -1460,14 +1476,14 @@
       });
     };
     // 今の部屋：⏳深さの外に流れた古い会話だけを探す（今送ったメッセージや見えている会話は拾わない）
-    scan(history, 'here', histDepth());
+    scan(withArc(curId, history), 'here', histDepth());   // 🗃退避棚（600通より前の会話）も一緒に探す
     // ほかの部屋（独立の部屋にいる時・独立の部屋の中身は使わない）
     if (!(cur && cur.solo)){
       threads.forEach(t => {
         if (t.id === curId || t.solo) return;
         let h = [];
         try { h = JSON.parse(localStorage.getItem(histKey(t.id)) || '[]'); } catch(e){ return; }
-        scan(h, t.id);
+        scan(withArc(t.id, h), t.id);
       });
     }
     if (!hits.length) return '';
@@ -1739,14 +1755,105 @@
     setTimeout(updateToBottom, 400);
   });
 
+  // ---------- 会話の保存：見える会話は最新600通まで。溢れた分は捨てずに🗃退避棚（arc_）へ ----------
+  const HIST_KEEP = 600;    // 保存する「見える会話」の数（裏の指示はこの数に入れない）
+  const HIST_HARD = 900;    // 裏の指示も含めた絶対の上限（容量の暴走防止）
+  const ARC_KEEP = 2500;    // 退避棚に取っておく見える会話の数（スレッドごと）
+  function arcKey(id){ return KP + 'arc_' + id; }
+  function msgKey(m){ return (m.role || '') + '|' + (m.ts || 0) + '|' + String(m.text || '').slice(0, 80); }
+  function loadArc(id){
+    try { const a = JSON.parse(localStorage.getItem(arcKey(id)) || '[]'); return Array.isArray(a) ? a : []; }
+    catch(e){ return []; }
+  }
+
+  // 保存する分（keep）と、溢れた古い分（over）に分ける。keepは必ずarrの後ろ側
+  function splitForSave(arr){
+    let keep = arr;
+    let vis = 0;
+    keep.forEach(m => { if (!m.hidden) vis++; });
+    if (vis > HIST_KEEP){
+      const skip = vis - HIST_KEEP;
+      let seen = 0, cut = 0;
+      for (let i = 0; i < keep.length; i++){
+        if (!keep[i].hidden){
+          if (seen === skip){ cut = i; break; }
+          seen++;
+        }
+      }
+      keep = keep.slice(cut);
+    }
+    if (keep.length > HIST_HARD) keep = keep.slice(-HIST_HARD);
+    const over = (keep === arr) ? [] : arr.slice(0, arr.length - keep.length);
+    return { keep: keep, over: over };
+  }
+  function capForSave(arr){ return splitForSave(arr).keep; }
+  // 会話の本体に🗃退避棚の古い会話をつないだ一本の流れ（記憶の検索用。時刻順・重複なし）
+  function withArc(id, list){
+    const arc = loadArc(id);
+    return arc.length ? mergeHistories(arc, list).merged : list;
+  }
+
+  // 今の会話（cur）にバックアップの会話（bak）を足す。今の会話は1通も消さない。時刻順に並べ直す
+  function mergeHistories(cur, bak){
+    const have = {};
+    cur.forEach(m => { have[msgKey(m)] = true; });
+    const add = [];
+    bak.forEach(m => {
+      if (!m || typeof m.text !== 'string') return;
+      const k = msgKey(m);
+      if (have[k]) return;
+      have[k] = true;
+      add.push(m);
+    });
+    const vis = add.filter(m => !m.hidden && !m.imgp);
+    if (!vis.length) return { merged: cur, added: add.length, addedVisible: 0, minTs: 0, maxTs: 0 };
+    const tagged = cur.concat(add).map((m, i) => ({ m: m, i: i }));
+    tagged.sort((a, b) => ((a.m.ts || 0) - (b.m.ts || 0)) || (a.i - b.i));
+    const tss = vis.map(m => m.ts || 0).filter(Boolean);
+    return {
+      merged: tagged.map(x => x.m), added: add.length, addedVisible: vis.length,
+      minTs: tss.length ? Math.min.apply(null, tss) : 0, maxTs: tss.length ? Math.max.apply(null, tss) : 0
+    };
+  }
+
+  // 退避棚への書き込み。容量がいっぱいなら、退避棚のいちばん古い分から手放して再挑戦（本体の会話には触らない）
+  function writeArc(id, list){
+    if (list.length > ARC_KEEP) list = list.slice(-ARC_KEEP);
+    for (let t = 0; t < 4 && list.length; t++){
+      try { localStorage.setItem(arcKey(id), JSON.stringify(list)); return true; }
+      catch(e){ list = list.slice(Math.ceil(list.length * 0.3)); }
+    }
+    return false;
+  }
+  let arcWarned = false;
+  function archiveOverflow(id, over){
+    const add = over.filter(m => m && !m.hidden && !m.imgp && typeof m.text === 'string' && m.text);
+    if (!add.length) return;
+    const r = mergeHistories(loadArc(id), add);     // 重複は足さない・時刻順
+    if (!r.addedVisible) return;
+    if (!writeArc(id, r.merged) && !arcWarned){
+      arcWarned = true;
+      addBubble('error','🗃 古い会話を退避棚にしまえなかったよ（容量がいっぱいかも）。⚙︎💾でバックアップを取って、使ってない背景画像を外してみてね');
+    }
+  }
+
+  let arcDone = {};   // 退避済みの目印（毎回ぜんぶ書き直さないため）
   function saveHistory(){
-    // 200件を超えた分は保存時だけ切り詰める（メモリ上の history は触らない）
-    // → 画面上のバブルの hidx がズレなくなる
-    const toSave = history.length > 200 ? history.slice(-200) : history;
+    // 上限を超えた分は保存時だけ切り詰める（メモリ上の history は触らない）
+    // → 画面上のバブルの hidx がズレなくなる。上限は見える会話600通（裏の指示は数えない）
+    const sp = splitForSave(history);
     try {
-      localStorage.setItem(histKey(curId), JSON.stringify(toSave));
+      localStorage.setItem(histKey(curId), JSON.stringify(sp.keep));
     } catch(e){
       addBubble('error','⚠️ 保存に失敗したよ（容量がいっぱいかも）。⚙︎の容量メーターを確認して、💾バックアップ→背景画像を外す・古い話題の整理をしてみて');
+      return;
+    }
+    if (sp.over.length){
+      const sig = msgKey(sp.over[0]);
+      const st = arcDone[curId];
+      const fresh = (st && st.sig === sig && st.n <= sp.over.length) ? sp.over.slice(st.n) : sp.over;
+      arcDone[curId] = { sig: sig, n: sp.over.length };
+      if (fresh.length) archiveOverflow(curId, fresh);
     }
   }
 
@@ -3377,6 +3484,10 @@
           hits.push({t: t, idx: idx, m: m});
         }
       });
+      loadArc(t.id).forEach(m => {              // 🗃退避棚の古い会話も探す
+        if (!m || m.hidden || typeof m.text !== 'string') return;
+        if (m.text.toLowerCase().indexOf(q) !== -1) hits.push({t: t, idx: -1, m: m, arc: true});
+      });
     });
     hits.sort((a, b) => (b.m.ts || 0) - (a.m.ts || 0));
     if (!hits.length){
@@ -3389,13 +3500,24 @@
       const meta = document.createElement('div');
       meta.className = 'hit-meta';
       const who = hit.m.role === 'model' ? get(LS.name,'紫堂') : '私';
-      meta.textContent = '💬 ' + hit.t.name + ' ・ ' + who +
+      meta.textContent = (hit.arc ? '🗃 ' : '💬 ') + hit.t.name + ' ・ ' + who +
         (hit.m.ts ? ' ・ ' + fmtDate(hit.m.ts) + ' ' + fmtTime(hit.m.ts) : '');
       const body = document.createElement('div');
       body.className = 'hit-text';
       body.textContent = snippet(hit.m.text, q);
       row.appendChild(meta); row.appendChild(body);
-      row.addEventListener('click', () => jumpToHit(hit));
+      if (hit.arc){
+        // 退避棚の会話はチャット画面には出ていないので、タップで全文を開く
+        const snip = body.textContent;
+        let open = false;
+        row.addEventListener('click', () => {
+          open = !open;
+          body.textContent = open ? hit.m.text : snip;
+          body.style.whiteSpace = open ? 'pre-wrap' : '';
+        });
+      } else {
+        row.addEventListener('click', () => jumpToHit(hit));
+      }
       box.appendChild(row);
     });
   }
@@ -3640,6 +3762,7 @@
     favSheet.classList.remove('show');
     menuSheet.classList.remove('show');
     snsSheet.classList.remove('show');
+    arcSheet.classList.remove('show');
     overlay.classList.remove('show');
   }
   document.getElementById('openSettings').addEventListener('click', openSheet);
@@ -3712,6 +3835,18 @@
         const snsSz = ((localStorage.getItem(LS.snsPosts) || '').length) * 2;
         if (snsSz > 0.01 * 1048576) msg += '\n🐦 タイムライン ' + mb(snsSz) + 'MB（写真付きは新しい40件まで保存）';
       } catch(e){}
+      try {
+        let arcSz = 0;
+        for (let i = 0; i < localStorage.length; i++){
+          const k = localStorage.key(i);
+          if (k && k.indexOf(KP + 'arc_') === 0) arcSz += (k.length + (localStorage.getItem(k) || '').length) * 2;
+        }
+        if (arcSz > 0.005 * 1048576) msg += '\n🗃 退避棚（古い会話）' + mb(arcSz) + 'MB';
+      } catch(e){}
+      try {
+        const lb = parseInt(get(LS.lastBackup,'0'), 10) || 0;
+        msg += '\n💾 最後のバックアップ：' + (lb ? (Math.floor((Date.now() - lb) / 86400000) + '日前（' + fmtDate(lb) + '）') : '記録なし');
+      } catch(e){}
       if (all > 3.5 * 1048576) msg += '\n⚠️ そろそろ余裕が少ないよ。💾バックアップを取って、使ってない背景画像を外すか古い話題を整理してね';
       document.getElementById('storageMeter').textContent = msg;
     } catch(e){}
@@ -3734,6 +3869,8 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    try { localStorage.setItem(LS.lastBackup, String(Date.now())); } catch(e){}
+    updateStorageMeter();
   });
 
   const restoreInput = document.getElementById('restoreInput');
@@ -3759,11 +3896,152 @@
     reader.readAsText(file);
   });
 
+  /* ---------- 会話だけ合流（今の会話は消さずに、バックアップ側にだけある昔の分を足す） ---------- */
+  // バックアップの hist_（会話）と arc_（退避棚）をスレッドごとにまとめて、今の会話との差分を調べる
+  function buildMergePlans(dump){
+    const preH = KP + 'hist_', preA = KP + 'arc_';
+    const bakBy = {};
+    Object.keys(dump).forEach(k => {
+      let id = null;
+      if (k.indexOf(preH) === 0) id = k.slice(preH.length);
+      else if (k.indexOf(preA) === 0) id = k.slice(preA.length);
+      if (!id) return;
+      let arr = [];
+      try { arr = JSON.parse(dump[k] || '[]'); } catch(e){ return; }
+      if (!Array.isArray(arr)) return;
+      bakBy[id] = (bakBy[id] || []).concat(arr);
+    });
+    const plans = [];
+    Object.keys(bakBy).forEach(id => {
+      const th = threads.find(t => t.id === id);
+      if (!th) return;                       // いまは無い部屋には触らない
+      let cur = [];
+      if (id === curId) cur = history;
+      else { try { cur = JSON.parse(localStorage.getItem(histKey(id)) || '[]'); } catch(e){ cur = []; } }
+      if (!Array.isArray(cur)) cur = [];
+      // すでに🗃退避棚に入っている分は「足す」対象にしない（何度合流しても同じ表示にならないように）
+      const inArc = {};
+      loadArc(id).forEach(m => { if (m) inArc[msgKey(m)] = true; });
+      const bak = bakBy[id].filter(m => m && typeof m === 'object' && !inArc[msgKey(m)]);
+      const r = mergeHistories(cur, bak);
+      if (r.addedVisible > 0) plans.push({ id: id, th: th, r: r, sp: splitForSave(r.merged) });
+    });
+    return plans;
+  }
+
+  // 合流した結果を保存する。600通を超えた古い分は🗃退避棚へ。成功したらtrue
+  function applyMergePlan(p){
+    try { localStorage.setItem(histKey(p.id), JSON.stringify(p.sp.keep)); }
+    catch(e){ return false; }
+    if (p.id === curId) history = p.sp.keep;
+    arcDone = {};
+    if (p.sp.over.length) archiveOverflow(p.id, p.sp.over);
+    // 退避棚のうち、いま会話の中に戻った分は棚から外す（二重に持たない）
+    const arc = loadArc(p.id);
+    if (arc.length){
+      const inKeep = {};
+      p.sp.keep.forEach(m => { inKeep[msgKey(m)] = true; });
+      const rest = arc.filter(m => !inKeep[msgKey(m)]);
+      if (rest.length !== arc.length){
+        try {
+          if (rest.length) localStorage.setItem(arcKey(p.id), JSON.stringify(rest));
+          else localStorage.removeItem(arcKey(p.id));
+        } catch(e){}
+      }
+    }
+    return true;
+  }
+
+  const mergeInput = document.getElementById('mergeInput');
+  document.getElementById('mergeBtn').addEventListener('click', () => {
+    if (busy){ alert('いま返事を待っている途中だよ。返事が来てからもう一度押してね'); return; }
+    mergeInput.click();
+  });
+  mergeInput.addEventListener('change', () => {
+    const file = mergeInput.files && mergeInput.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const dump = JSON.parse(reader.result);
+        if (!dump || typeof dump !== 'object' || !Object.keys(dump).some(k => k.indexOf(KP) === 0)){
+          throw new Error('このアプリのバックアップじゃないみたい（別のキャラのファイルかも）');
+        }
+        const plans = buildMergePlans(dump);
+        if (!plans.length){
+          alert('足せる会話は見つからなかったよ。\nこのバックアップにはない、または今の会話にもう全部入ってるみたい。別の日のバックアップがあれば、そっちも試してみてね');
+          return;
+        }
+        const lines = plans.map(p => '・「' + p.th.name + '」に ' + p.r.addedVisible + '通' +
+          (p.r.minTs ? '（' + fmtDate(p.r.minTs) + ' ' + fmtTime(p.r.minTs) + ' 〜 ' + fmtDate(p.r.maxTs) + ' ' + fmtTime(p.r.maxTs) + '）' : ''));
+        const anyOver = plans.some(p => p.sp.over.some(m => !m.hidden));
+        if (!confirm('バックアップにだけ残っていた会話が見つかったよ：\n' + lines.join('\n') +
+          '\n\n今の会話はそのまま残して、時刻順に足すね。' +
+          (anyOver ? '\n（会話が' + HIST_KEEP + '通を超えるぶんは、古い方から🗃退避棚に入るよ。消えないよ）' : '') + '\n合流する？')) return;
+        let failed = 0;
+        plans.forEach(p => { if (!applyMergePlan(p)) failed++; });
+        renderAll();
+        if (failed) alert('一部の部屋は容量がいっぱいで足せなかったよ…⚙︎💾の容量メーターを見てね');
+        else { alert('合流したよ！上までスクロールして確かめてみてね📜'); closeSheets(); }
+      } catch(e){
+        alert('読み込めなかった…バックアップファイルか確認してみて（' + e.message + '）');
+      }
+      mergeInput.value = '';
+    };
+    reader.readAsText(file);
+  });
+
+  /* ---------- 💾 バックアップのお知らせ（最後の保存から7日たったらアプリを開いた時に教える） ---------- */
+  function maybeBackupNag(){
+    try {
+      const DAY = 86400000;
+      const last = parseInt(get(LS.lastBackup,'0'), 10) || 0;
+      const nagAt = parseInt(get(LS.backupNagAt,'0'), 10) || 0;
+      if (last && Date.now() - last < 7 * DAY) return;
+      if (nagAt && Date.now() - nagAt < 20 * 3600 * 1000) return;   // 出すのは1日1回まで
+      let total = 0;
+      threads.forEach(t => { try { total += JSON.parse(localStorage.getItem(histKey(t.id)) || '[]').length; } catch(e){} });
+      if (total < 20) return;                                        // 使い始めたばかりの時は出さない
+      localStorage.setItem(LS.backupNagAt, String(Date.now()));
+      const hint = chatEl.querySelector('.empty-hint');
+      if (hint) hint.remove();
+      const d = document.createElement('div');
+      d.className = 'msg memo';
+      const label = document.createElement('div');
+      label.className = 'memo-label';
+      label.textContent = '💾 バックアップのお知らせ';
+      const body = document.createElement('div');
+      body.textContent = (last ? ('最後のバックアップから' + Math.floor((Date.now() - last) / DAY) + '日たってるよ。') : 'バックアップの記録がまだないよ。') +
+        '\nたくさん話したぶんは、ホーム画面のアプリを消したりすると一緒に消えちゃうから、ここで1つ保存しておこうね🫶';
+      const go = document.createElement('button');
+      go.className = 'copy-btn';
+      go.textContent = '💾 今すぐ保存する';
+      go.addEventListener('click', () => {
+        document.getElementById('backupBtn').click();
+        go.textContent = '✓ 保存したよ（ファイルは大切にね）';
+        go.disabled = true;
+      });
+      const later = document.createElement('button');
+      later.className = 'copy-btn';
+      later.style.marginLeft = '8px';
+      later.style.background = 'transparent';
+      later.style.border = '1px solid rgba(147,168,173,.5)';
+      later.style.color = 'var(--ink-dim)';
+      later.textContent = 'あとで';
+      later.addEventListener('click', () => d.remove());
+      d.appendChild(label); d.appendChild(body); d.appendChild(go); d.appendChild(later);
+      chatEl.appendChild(d);
+      scrollBottom();
+    } catch(e){}
+  }
+
   document.getElementById('clearBtn').addEventListener('click', () => {
     const t = curThread();
-    if (confirm('「' + (t ? t.name : '') + '」の履歴を消す？（思い出ノートと設定は残るよ）')){
+    if (confirm('「' + (t ? t.name : '') + '」の履歴を消す？（思い出ノートと設定は残るよ。🗃退避棚の古い会話も一緒に消えるよ）')){
       history = [];
       localStorage.removeItem(histKey(curId));
+      localStorage.removeItem(arcKey(curId));
+      arcDone = {};
       renderAll();
       closeSheets();
     }
@@ -4213,12 +4491,98 @@
   sheet.addEventListener('input', markDirty);
   sheet.addEventListener('change', markDirty);
 
-  [sheet, threadSheet, searchSheet, favSheet, menuSheet].forEach(attachSwipeClose);
+  [sheet, threadSheet, searchSheet, favSheet, menuSheet, arcSheet].forEach(attachSwipeClose);
 
   document.getElementById('imgPromptBtn').addEventListener('click', () => {
     closeSheets();
     makeImagePrompt();
   });
+
+  /* ---------- 📜 退避棚ビューア（古い会話を日付ごとに読む。読むだけ） ---------- */
+  function arcGroups(list){
+    const map = {}, order = [];
+    list.forEach(m => {
+      if (!m || m.hidden || typeof m.text !== 'string' || !m.text) return;
+      const k = m.ts ? dateKey(m.ts) : 'none';
+      if (!map[k]){ map[k] = { key: k, ts: m.ts || 0, items: [] }; order.push(k); }
+      map[k].items.push(m);
+    });
+    const groups = order.map(k => map[k]);
+    groups.forEach(g => g.items.sort((a, b) => (a.ts || 0) - (b.ts || 0)));
+    groups.sort((a, b) => (b.ts || 0) - (a.ts || 0));      // 新しい日が上
+    return groups;
+  }
+
+  const arcThreadSel = document.getElementById('arcThreadSel');
+  const arcView = document.getElementById('arcView');
+  function renderArcView(){
+    arcView.innerHTML = '';
+    const groups = arcGroups(loadArc(arcThreadSel.value));
+    if (!groups.length){
+      const e = document.createElement('div');
+      e.className = 'hint';
+      e.textContent = 'まだ退避棚は空っぽだよ。会話が600通を超えて溢れた古い分が、ここに自動でたまるよ。';
+      arcView.appendChild(e);
+      return;
+    }
+    const cname = get(LS.name,'紫堂'), uname = get(LS.uname,'') || '私';
+    groups.forEach(g => {
+      const row = document.createElement('div');
+      row.className = 'hit-row';
+      const meta = document.createElement('div');
+      meta.className = 'hit-meta';
+      meta.style.fontSize = '13px';
+      meta.style.marginBottom = '0';
+      const head = '📅 ' + (g.ts ? fmtDate(g.ts) : '日付なし') + ' ・ ' + g.items.length + '通';
+      meta.textContent = head + '　▾';
+      const body = document.createElement('div');
+      body.hidden = true;
+      let built = false;
+      row.addEventListener('click', () => {
+        if (!built){                                         // 開いた時にはじめて中身を作る（軽くするため）
+          built = true;
+          g.items.forEach(m => {
+            const it = document.createElement('div');
+            it.style.cssText = 'border-top:1px solid rgba(183,110,121,.18);padding:8px 0 2px;margin-top:8px';
+            const who = document.createElement('div');
+            who.className = 'hit-meta';
+            who.textContent = (m.role === 'model' ? cname : uname) + (m.ts ? ' ・ ' + fmtTime(m.ts) : '');
+            const tx = document.createElement('div');
+            tx.className = 'hit-text';
+            tx.style.whiteSpace = 'pre-wrap';
+            tx.textContent = (m.role === 'model') ? stripThoughtLabels(stripMd(m.text)) : m.text;
+            it.appendChild(who); it.appendChild(tx);
+            body.appendChild(it);
+          });
+        }
+        body.hidden = !body.hidden;
+        meta.textContent = head + (body.hidden ? '　▾' : '　▴');
+      });
+      row.appendChild(meta); row.appendChild(body);
+      arcView.appendChild(row);
+    });
+  }
+  function openArcSheet(){
+    closeSheets();
+    arcThreadSel.innerHTML = '';
+    let first = null, hasCur = false;
+    threads.forEach(t => {
+      const n = loadArc(t.id).filter(m => m && !m.hidden).length;
+      if (!n) return;
+      const o = document.createElement('option');
+      o.value = t.id;
+      o.textContent = (t.arc ? '🗂 ' : '') + t.name + '（' + n + '通）';
+      arcThreadSel.appendChild(o);
+      if (!first) first = t.id;
+      if (t.id === curId) hasCur = true;
+    });
+    if (first) arcThreadSel.value = hasCur ? curId : first;
+    renderArcView();
+    arcSheet.classList.add('show');
+    overlay.classList.add('show');
+  }
+  document.getElementById('arcBtn').addEventListener('click', openArcSheet);
+  arcThreadSel.addEventListener('change', renderArcView);
 
   document.getElementById('favBtn').addEventListener('click', () => {
     closeSheets();
@@ -5410,6 +5774,7 @@
   updateModeBtn();
   renderAll();
   snsUpdateBadge();
+  setTimeout(maybeBackupNag, 2500);
   if (activeKeyMissing()) {
     setTimeout(openSheet, 600);
   } else {
